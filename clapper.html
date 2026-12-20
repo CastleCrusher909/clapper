@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Clapper</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; margin: 0; padding: 24px; display: flex; flex-direction: column; align-items: center; gap: 16px; transition: background .4s; }
+  body.on { background: #3b2f12; }
+  h1 { margin: 0; }
+  p { margin: 0; color: #94a3b8; text-align: center; }
+  #lamp { font-size: 110px; line-height: 1; filter: grayscale(1) brightness(.5); transition: filter .3s; cursor: pointer; user-select: none; }
+  body.on #lamp { filter: drop-shadow(0 0 40px #fde047); }
+  #state { font-size: 20px; font-weight: 600; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+  button { padding: 8px 16px; border-radius: 8px; border: 0; background: #f59e0b; color: #111; font-weight: 600; cursor: pointer; }
+  button.ghost { background: #334155; color: #e2e8f0; }
+  button:disabled { opacity: .5; cursor: default; }
+  details { width: 560px; max-width: 92vw; background: #1e293b; border-radius: 10px; padding: 10px 14px; }
+  summary { cursor: pointer; font-weight: 600; }
+  label { display: block; font-size: 13px; color: #94a3b8; margin-top: 10px; }
+  input { width: 100%; box-sizing: border-box; padding: 7px 9px; margin-top: 3px; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #e2e8f0; }
+  #meters { display: flex; gap: 14px; flex-wrap: wrap; justify-content: center; }
+  .meter { width: 170px; font-size: 13px; }
+  .bar { height: 10px; background: #1e293b; border-radius: 5px; overflow: hidden; margin-top: 4px; }
+  .fill { height: 100%; width: 0; background: #f59e0b; transition: width .1s; }
+  #log { width: 560px; max-width: 92vw; height: 150px; overflow-y: auto; background: #020617; border-radius: 10px; padding: 8px 12px; font: 12px ui-monospace, monospace; color: #94a3b8; box-sizing: border-box; }
+  #status { font-size: 13px; color: #94a3b8; }
+</style>
+</head>
+<body>
+  <h1>Clapper</h1>
+  <p><b>Clap</b> to switch the lamps on or off.</p>
+
+  <div id="lamp" title="Click to toggle">💡</div>
+  <div id="state">Lamps: unknown</div>
+
+  <div class="row">
+    <button id="start">Start mic</button>
+    <button class="ghost" id="testOn">Test ON</button>
+    <button class="ghost" id="testOff">Test OFF</button>
+  </div>
+  <div id="status">Demo mode: add your Voice Monkey details below to control real lamps.</div>
+
+  <div id="meters"></div>
+
+  <details id="settings">
+    <summary>Settings (saved in this browser only)</summary>
+    <label>Teachable Machine model link
+      <input id="model" value="https://teachablemachine.withgoogle.com/models/6BENI1Pnr/"></label>
+    <label>Voice Monkey API token (keep it private)
+      <input id="token" type="password" placeholder="from app.voicemonkey.io"></label>
+    <label>Trigger device ID: your toggle trigger, or the "lamps ON" one
+      <input id="onId" placeholder="e.g. lamps-toggle"></label>
+    <label>"Lamps OFF" trigger device ID (leave empty if you use one toggle trigger)
+      <input id="offId" placeholder="optional"></label>
+    <label>Seconds between actions (stops your own claps from flickering the lamps)
+      <input id="cooldown" type="number" min="0.5" step="0.5" value="2"></label>
+  </details>
+
+  <div id="log"></div>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@1.3.1/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/speech-commands@0.4.0/dist/speech-commands.min.js"></script>
+<!-- Optional, not in git: config.js can hold your private settings (see config.example.js) -->
+<script src="config.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const config = window.CLAPPER_CONFIG || {};
+const fields = ['model', 'token', 'onId', 'offId', 'cooldown'];
+fields.forEach(f => {
+  if (config[f]) $(f).value = config[f];
+  const saved = localStorage.getItem('clapper.' + f);
+  if (saved) $(f).value = saved;   // an empty saved value never wipes the default
+  $(f).addEventListener('change', () => { localStorage.setItem('clapper.' + f, $(f).value.trim()); updateStatus(); });
+});
+if (!$('token').value) $('settings').open = true;
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  $('log').insertAdjacentHTML('afterbegin', `<div>${t}  ${msg}</div>`);
+}
+function configured() { return $('token').value.trim() && ($('onId').value.trim() || $('offId').value.trim()); }
+// one trigger filled in = that routine toggles the lamps itself
+function toggleMode() { return !$('onId').value.trim() !== !$('offId').value.trim(); }
+function updateStatus() {
+  if (!$('start').disabled) $('status').textContent = configured()
+    ? 'Voice Monkey connected. Click Start mic.'
+    : 'Demo mode: add your Voice Monkey details below to control real lamps.';
+}
+updateStatus();
+
+// ---------- Lamp control ----------
+let lampsOn = null;       // null = unknown
+let lastAction = 0;
+
+function showState() {
+  document.body.classList.toggle('on', lampsOn === true);
+  $('state').textContent = 'Lamps: ' + (lampsOn === null ? 'unknown' : lampsOn ? 'ON' : 'OFF');
+}
+
+async function setLamps(on, reason) {
+  const cooldown = (parseFloat($('cooldown').value) || 2) * 1000;
+  const now = performance.now();
+  if (now - lastAction < cooldown) return;
+  lastAction = now;
+  lampsOn = on; showState();
+  log(`${reason} → lamps ${on ? 'ON' : 'OFF'}`);
+  if (!configured()) { log('  (demo mode, nothing sent)'); return; }
+
+  const url = 'https://api-v3.voicemonkey.io/trigger?' + new URLSearchParams({
+    token: $('token').value.trim(),
+    device: toggleMode() ? ($('onId').value.trim() || $('offId').value.trim())
+                         : on ? $('onId').value.trim() : $('offId').value.trim(),
+  });
+  try {
+    const res = await fetch(url);
+    const body = await res.json().catch(() => ({}));
+    log(res.ok ? '  Voice Monkey: OK' : `  Voice Monkey error ${res.status}: ${body.error || ''}`);
+  } catch (e) {
+    // A plain GET still reaches the server even if the browser blocks reading the reply,
+    // so never retry here (that would trigger the routine twice).
+    log("  sent (the browser couldn't read Voice Monkey's reply)");
+  }
+}
+
+$('testOn').onclick = () => { lastAction = 0; setLamps(true, 'Test button'); };
+$('testOff').onclick = () => { lastAction = 0; setLamps(false, 'Test button'); };
+$('lamp').onclick = () => { lastAction = 0; setLamps(lampsOn !== true, 'Click'); };
+
+// ---------- Listening ----------
+$('start').onclick = async () => {
+  if (typeof speechCommands === 'undefined') {
+    $('status').textContent = "The TensorFlow scripts didn't load. Open this page in Chrome with internet access.";
+    return;
+  }
+  let url = $('model').value.trim();
+  if (!url.endsWith('/')) url += '/';
+  $('start').disabled = true;
+  $('status').textContent = 'Loading model…';
+  try {
+    const rec = speechCommands.create('BROWSER_FFT', undefined, url + 'model.json', url + 'metadata.json');
+    await rec.ensureModelLoaded();
+    const labels = rec.wordLabels();
+    let clapIdx = labels.findIndex(l => /clap/i.test(l));
+    const others = labels.map((_, i) => i).filter(i => !/background|noise/i.test(labels[i]));
+    if (clapIdx < 0) clapIdx = others[0];
+
+    $('meters').innerHTML = labels.map((l, i) =>
+      `<div class="meter">${l}${i === clapIdx ? ' → toggle' : ''}
+       <div class="bar"><div class="fill" id="m${i}"></div></div></div>`).join('');
+
+    await rec.listen(result => {
+      const s = result.scores;
+      s.forEach((v, i) => $('m' + i).style.width = (v * 100) + '%');
+      if (s[clapIdx] > 0.75) setLamps(lampsOn !== true, `Clap (${Math.round(s[clapIdx] * 100)}%)`);
+    },{ probabilityThreshold: 0, invokeCallbackOnNoiseAndUnknown: true, overlapFactor: 0.75 });
+
+    $('status').textContent = configured() ? 'Listening 🎤 (controlling real lamps)' : 'Listening 🎤 (demo mode)';
+    log('Listening');
+  } catch (e) {
+    console.error(e);
+    $('status').textContent = 'Could not load: ' + e.message;
+    $('start').disabled = false;
+  }
+};
+</script>
+</body>
+</html>

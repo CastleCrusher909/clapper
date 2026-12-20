@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Clap & Roll</title>
+<style>
+  body { font-family: system-ui, sans-serif; background: #111827; color: #e5e7eb; margin: 0; padding: 24px; display: flex; flex-direction: column; align-items: center; gap: 14px; }
+  h1 { margin: 0; font-size: 28px; }
+  p { margin: 0; color: #9ca3af; }
+  #setup { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; justify-content: center; }
+  input { width: 440px; max-width: 80vw; padding: 8px 10px; border-radius: 8px; border: 1px solid #374151; background: #1f2937; color: #e5e7eb; font-size: 14px; }
+  button { padding: 8px 16px; border-radius: 8px; border: 0; background: #f59e0b; color: #111827; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  #status { font-size: 13px; color: #9ca3af; }
+  canvas { border-radius: 12px; max-width: 100%; background: #0b1020; }
+  #meters { display: flex; gap: 16px; flex-wrap: wrap; justify-content: center; }
+  .meter { width: 200px; font-size: 13px; }
+  .bar { height: 12px; background: #1f2937; border-radius: 6px; overflow: hidden; margin-top: 4px; }
+  .fill { height: 100%; width: 0; background: #f59e0b; transition: width .1s; }
+  .hint { font-size: 13px; }
+</style>
+</head>
+<body>
+  <h1>Clap & Roll</h1>
+  <p>Roll your <b>R</b> to drive. <b>Clap</b> to jump the cones.</p>
+
+  <div id="setup">
+    <input id="url" placeholder="Paste your model link: https://teachablemachine.withgoogle.com/models/XXXX/">
+    <button id="start">Start mic</button>
+    <span id="status"></span>
+  </div>
+
+  <canvas id="game" width="900" height="300"></canvas>
+  <div id="meters"></div>
+  <p class="hint">No mic yet? Hold <b>→</b> to drive and press <b>Space</b> to jump.</p>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@1.3.1/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/speech-commands@0.4.0/dist/speech-commands.min.js"></script>
+<script>
+// ---------- Model / mic ----------
+const urlInput = document.getElementById('url');
+const startBtn = document.getElementById('start');
+const statusEl = document.getElementById('status');
+const metersEl = document.getElementById('meters');
+urlInput.value = localStorage.getItem('clapRollModel') || 'https://teachablemachine.withgoogle.com/models/6BENI1Pnr/';
+
+let audioGasUntil = 0;   // R detected recently -> keep the gas on until this time
+let lastClap = 0;
+
+startBtn.onclick = async () => {
+  let url = urlInput.value.trim();
+  if (!url) { statusEl.textContent = 'Paste your model link first.'; return; }
+  if (typeof speechCommands === 'undefined') {
+    statusEl.textContent = "The TensorFlow scripts didn't load. Open this page in Chrome with internet access.";
+    return;
+  }
+  if (!url.endsWith('/')) url += '/';
+  localStorage.setItem('clapRollModel', url);
+  startBtn.disabled = true;
+  statusEl.textContent = 'Loading model…';
+  try {
+    const rec = speechCommands.create('BROWSER_FFT', undefined, url + 'model.json', url + 'metadata.json');
+    await rec.ensureModelLoaded();
+    const labels = rec.wordLabels();
+
+    let clapIdx = labels.findIndex(l => /clap/i.test(l));
+    let rIdx = labels.findIndex(l => /^r+$|roll/i.test(l.trim()));
+    const others = labels.map((l, i) => i).filter(i => !/background|noise/i.test(labels[i]));
+    if (clapIdx < 0) clapIdx = others[0];
+    if (rIdx < 0) rIdx = others.find(i => i !== clapIdx);
+
+    metersEl.innerHTML = labels.map((l, i) =>
+      `<div class="meter">${l}${i === clapIdx ? ' → jump' : i === rIdx ? ' → gas' : ''}
+       <div class="bar"><div class="fill" id="m${i}"></div></div></div>`).join('');
+
+    await rec.listen(result => {
+      const s = result.scores;
+      s.forEach((v, i) => document.getElementById('m' + i).style.width = (v * 100) + '%');
+      const now = performance.now();
+      if (s[rIdx] > 0.5) audioGasUntil = now + 450;
+      if (s[clapIdx] > 0.7 && now - lastClap > 600) { lastClap = now; jumpOrRestart(); }
+    }, { probabilityThreshold: 0, invokeCallbackOnNoiseAndUnknown: true, overlapFactor: 0.75 });
+
+    statusEl.textContent = 'Listening 🎤';
+  } catch (e) {
+    console.error(e);
+    statusEl.textContent = 'Could not load: ' + e.message;
+    startBtn.disabled = false;
+  }
+};
+
+// ---------- Keyboard fallback ----------
+let keyGas = false;
+addEventListener('keydown', e => {
+  if (e.code === 'ArrowRight') keyGas = true;
+  if (e.code === 'Space' && document.activeElement !== urlInput) { e.preventDefault(); jumpOrRestart(); }
+});
+addEventListener('keyup', e => { if (e.code === 'ArrowRight') keyGas = false; });
+
+// ---------- Game ----------
+const cv = document.getElementById('game'), ctx = cv.getContext('2d');
+const W = cv.width, H = cv.height, GROUND = 250, CAR_X = 120, CAR_W = 70, CAR_H = 30;
+const MAX_SPEED = 320, JUMP_V = 720, GRAVITY = 1500;
+let best = +localStorage.getItem('clapRollBest') || 0;
+let g;
+
+function reset() {
+  g = { dist: 0, speed: 0, y: 0, vy: 0, cones: [], nextCone: 700, over: false, overAt: 0, wheel: 0, puffs: [] };
+}
+reset();
+
+function jumpOrRestart() {
+  if (g.over) { if (performance.now() - g.overAt > 800) reset(); return; }
+  if (g.y === 0) g.vy = JUMP_V;
+}
+cv.onclick = jumpOrRestart;
+
+function update(dt) {
+  if (g.over) return;
+  const gas = keyGas || performance.now() < audioGasUntil;
+  const target = gas ? MAX_SPEED : 0;
+  g.speed += (target - g.speed) * Math.min(1, dt * (gas ? 2 : 1.5));
+  g.dist += g.speed * dt;
+  g.wheel += g.speed * dt / 9;
+
+  // jump physics (y = height above ground)
+  if (g.y > 0 || g.vy > 0) {
+    g.vy -= GRAVITY * dt;
+    g.y = Math.max(0, g.y + g.vy * dt);
+    if (g.y === 0) g.vy = 0;
+  }
+
+  // spawn cones ahead
+  while (g.nextCone < g.dist + W) {
+    g.cones.push({ x: g.nextCone, h: 26 + Math.random() * 14 });
+    g.nextCone += 380 + Math.random() * 420;
+  }
+  g.cones = g.cones.filter(c => c.x - g.dist > -100);
+
+  // exhaust
+  if (gas && Math.random() < 0.5) g.puffs.push({ x: CAR_X - 6, y: GROUND - g.y - 10, r: 4, a: 0.6 });
+  g.puffs.forEach(p => { p.x -= (g.speed * 0.5 + 30) * dt; p.r += 14 * dt; p.a -= 0.9 * dt; });
+  g.puffs = g.puffs.filter(p => p.a > 0);
+
+  // collision
+  for (const c of g.cones) {
+    const cx = CAR_X + (c.x - g.dist);
+    if (cx < CAR_X + CAR_W - 8 && cx + 26 > CAR_X + 8 && g.y < c.h - 4) {
+      g.over = true; g.overAt = performance.now();
+      const score = Math.floor(g.dist / 10);
+      if (score > best) { best = score; localStorage.setItem('clapRollBest', best); }
+    }
+  }
+}
+
+function draw() {
+  const sky = ctx.createLinearGradient(0, 0, 0, GROUND);
+  sky.addColorStop(0, '#0b1020'); sky.addColorStop(1, '#312e81');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, H);
+
+  // far hills (parallax)
+  ctx.fillStyle = '#1e1b4b';
+  for (let i = -1; i < 6; i++) {
+    const x = i * 220 - (g.dist * 0.2) % 220;
+    ctx.beginPath(); ctx.arc(x, GROUND + 40, 140, Math.PI, 0); ctx.fill();
+  }
+
+  // road
+  ctx.fillStyle = '#1f2937'; ctx.fillRect(0, GROUND, W, H - GROUND);
+  ctx.fillStyle = '#fbbf24';
+  for (let x = -(g.dist % 60); x < W; x += 60) ctx.fillRect(x, GROUND + 22, 30, 4);
+
+  // cones
+  for (const c of g.cones) {
+    const x = CAR_X + (c.x - g.dist);
+    ctx.fillStyle = '#f97316';
+    ctx.beginPath(); ctx.moveTo(x, GROUND); ctx.lineTo(x + 13, GROUND - c.h); ctx.lineTo(x + 26, GROUND); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.fillRect(x + 7, GROUND - c.h * 0.55, 12, 4);
+  }
+
+  // exhaust
+  g.puffs.forEach(p => { ctx.fillStyle = `rgba(200,200,220,${p.a})`; ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, 7); ctx.fill(); });
+
+  // car
+  const top = GROUND - g.y - CAR_H - 8;
+  ctx.fillStyle = g.over ? '#6b7280' : '#ef4444';
+  ctx.fillRect(CAR_X, top + 10, CAR_W, CAR_H - 10);
+  ctx.fillRect(CAR_X + 16, top - 4, 34, 16);
+  ctx.fillStyle = '#93c5fd'; ctx.fillRect(CAR_X + 20, top, 12, 10); ctx.fillRect(CAR_X + 35, top, 12, 10);
+  for (const wx of [CAR_X + 15, CAR_X + CAR_W - 15]) {
+    const wy = GROUND - g.y - 8;
+    ctx.fillStyle = '#111'; ctx.beginPath(); ctx.arc(wx, wy, 9, 0, 7); ctx.fill();
+    ctx.strokeStyle = '#9ca3af'; ctx.lineWidth = 2; ctx.beginPath();
+    ctx.moveTo(wx, wy); ctx.lineTo(wx + Math.cos(g.wheel) * 7, wy + Math.sin(g.wheel) * 7); ctx.stroke();
+  }
+
+  // HUD
+  ctx.fillStyle = '#e5e7eb'; ctx.font = 'bold 18px system-ui';
+  ctx.fillText(`Distance ${Math.floor(g.dist / 10)}`, 16, 28);
+  ctx.fillText(`Best ${best}`, 16, 52);
+  ctx.textAlign = 'center';
+  if (g.over) {
+    ctx.font = 'bold 34px system-ui'; ctx.fillText('CRASH! 💥', W / 2, 120);
+    ctx.font = '18px system-ui'; ctx.fillText('Clap (or Space) to try again', W / 2, 152);
+  } else if (g.dist < 5) {
+    ctx.font = 'bold 26px system-ui'; ctx.fillText('Rrrrrroll your R to go!', W / 2, 130);
+  }
+  ctx.textAlign = 'left';
+}
+
+let last = performance.now();
+function loop(t) {
+  const dt = Math.min(0.05, (t - last) / 1000); last = t;
+  update(dt); draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
